@@ -1,0 +1,4 @@
+{
+  "purpose": "Selected frozen flow checkpoints for the optional Generator adapter; this repository does not submit a SAC campaign.",
+  "flow_checkpoint_epochs": {"lift": 2500, "can": 3000, "square": 2500}
+}

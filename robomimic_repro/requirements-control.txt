@@ -1,0 +1,4 @@
+# Control core and CPU demo; robot smoke additionally needs requirements.txt.
+-r requirements-core.txt
+numpy>=1.26,<3
+scipy>=1.11,<2

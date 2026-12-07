@@ -1,0 +1,3 @@
+# Standalone finite differences, reconstruction, demo, and mathematical tests.
+torch>=2.4,<3
+pytest>=8,<10
