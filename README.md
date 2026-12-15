@@ -12,6 +12,12 @@ This repository contains an independent research prototype of the following loop
 
 ## Current status
 
+**Paired experiments with Madhumitha Thota's framework** are available in
+[Joint steering](docs/paired-steering.md). The optional integration uses
+adaptive response probes with this repository's control and replay code.
+It includes a [400-episode synthetic comparison](docs/paired-results.csv)
+and a probe-only OpenVLA diagnostic. The new GPU path has not been run on the 7B checkpoint.
+
 | Component | Status |
 | --- | --- |
 | PSS response geometry, activation hooks, dynamics fitting, controllability options, LQR, rollout selection | Implemented; CPU tests pass |
@@ -35,7 +41,7 @@ python -m pytest -q
 python robomimic_repro/demo_activation_control.py --output results/cpu-demo
 ```
 
-The test suite contains 35 checks. The demo writes `model.npz` and `summary.json`, including held-out prediction error, Riccati diagnostics, trajectories, candidate rewards, and a frozen-weight check. Its returns are synthetic control results, not robot task success rates.
+The base tests run without the optional framework. Install `requirements-joint.txt` to enable the paired tests as well. The demo writes `model.npz` and `summary.json`, including held-out prediction error, Riccati diagnostics, trajectories, candidate rewards, and a frozen-weight check. Its returns are synthetic control results.
 
 ## Code map
 

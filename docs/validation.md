@@ -4,7 +4,7 @@ This file separates source implementation, execution checks and performance evid
 
 ## CPU
 
-The imported source has 35 tests: 19 PSS mathematical checks, 10 control-core/branching checks and 6 OpenVLA interface/PID/replay checks. They run without simulator packages or model checkpoints. Coverage includes independent batch solutions for finite-horizon quadratic tracking, held-out affine predictions, DARE stability checks, zero-delta equivalence, hook cleanup and simulator branch isolation.
+The original 35 tests cover PSS, controller math, simulator branching, hooks, PID and replay. Eight additional tests cover the paired runner, query accounting, success semantics and quantized responses. All 43 passed with the joint dependencies. See [paired CPU measurements](paired-steering.md) for the separate experiments.
 
 The synthetic demo uses a small frozen neural policy driving a four-state linear plant. It verifies identification, control and frozen weights. It does not establish robot performance or an additional benefit from lookahead over LQR.
 

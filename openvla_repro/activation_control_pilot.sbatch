@@ -22,4 +22,4 @@ cd "$VLA_STEERING_ROOT"
 nvidia-smi
 python -m pytest -q
 srun --unbuffered python -u openvla_repro/activation_control_pilot.py \
-  --work "$OPENVLA_WORK" --output "$OPENVLA_WORK/results/activation_lqr_${SLURM_JOB_ID}"
+  --work "$OPENVLA_WORK" --output "$OPENVLA_WORK/results/activation_lqr_${SLURM_JOB_ID}" "$@"

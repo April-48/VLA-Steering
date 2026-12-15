@@ -1,0 +1,11 @@
+policy,method,episodes,successes,mean_return,mean_policy_queries,errors,fallback_steps
+toy,baseline,40,0,-34.096436,25.0,0,0
+toy,lqr,40,40,-21.681603,1099.6,0,0
+toy,combined,40,39,-21.457538,4519.05,0,0
+toy,fixed,40,40,-21.681231,1330.225,0,0
+toy,joint,40,40,-21.681381,1522.2,0,0
+mini,baseline,40,20,-16.523957,20.65,0,0
+mini,lqr,40,40,-10.188655,790.275,0,0
+mini,combined,40,40,-10.173106,2181.575,0,0
+mini,fixed,40,40,-10.18076,724.325,0,0
+mini,joint,40,40,-10.18827,964.375,0,0

@@ -2,6 +2,8 @@
 
 The pilot connects selected OpenVLA FFN neuron coefficients to response probing, affine height dynamics, LQR and LIBERO lookahead. The recorded GPU run stopped during response-subspace construction; see [validation status](../docs/validation.md).
 
+For the optional integration, see [adaptive probes](../docs/paired-steering.md#openvla-diagnostic). The default remains fixed forward probing. The script and Slurm wrapper accept `--adaptive-probes` and `--probe-only`. The updated evaluator uses the environment's success signal for the bonus and records termination separately from success.
+
 ## Runtime prerequisites
 
 Use a separate, working Linux/CUDA OpenVLA runtime with its upstream `experiments` package, LIBERO, model dependencies, simulator backend and checkpoint already prepared. The recorded run used PyTorch `2.2.0+cu121`, NumPy `1.26.4` and TensorFlow `2.15.0`. The root CPU-demo requirements are not the dependency lock for that GPU runtime.

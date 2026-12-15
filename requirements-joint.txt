@@ -1,0 +1,4 @@
+-r requirements.txt
+matplotlib>=3.7
+pillow>=9
+vla-steering-research @ git+https://github.com/MadhumithaThota/vla-activation-steering.git@52301eb27e36244530c67cf7e3662b4b4b76707c

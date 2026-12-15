@@ -18,8 +18,9 @@ import torch
 
 import activation_control as control_core
 import activation_steering as steering_adapter
+import joint_control
 import pss as pss_core
-from activation_control import Candidate, candidate_set, dare_gain, fit_model, select_by_rollout
+from activation_control import fit_model, select_by_rollout
 from activation_steering import (CLUSTER_SOURCE, UP_CLUSTER, FFNCoefficientIntervention,
                                  HeightPID, audit_neurons)
 from pss import estimate_basis
@@ -29,6 +30,14 @@ def save_json(path, data):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(data, indent=2, allow_nan=False)+'\n')
     temporary.replace(path)
+
+
+def verify_frozen(model, versions, report):
+    unchanged = versions == [parameter._version for parameter in model.parameters()]
+    frozen = all(not p.requires_grad and p.grad is None for p in model.parameters())
+    report.update(parameter_versions_unchanged=unchanged, parameters_frozen_without_gradients=frozen)
+    if not unchanged or not frozen:
+        raise RuntimeError('Frozen VLA parameter checks failed')
 
 
 class VLAQueries:
@@ -83,16 +92,18 @@ class LIBEROReplay:
         self.env.seed(self.seed)
         self.env.reset()
         self.observation = self.env.set_init_state(self.initial_state)
-        self.done = False
+        self.done = self.success = False
         for _ in range(self.warmup):
-            self.observation, _, _, _ = self.env.step([0., 0., 0., 0., 0., 0., -1.])
+            self.observation, _, done, _ = self.env.step([0., 0., 0., 0., 0., 0., -1.])
+            if done or self.env.check_success():
+                raise RuntimeError('Task ended during warm-up')
         self.history = []
 
     def state(self):
         return np.asarray([self.observation['robot0_eef_pos'][2]], dtype=float)
 
     def snapshot(self):
-        return dict(history=deepcopy(self.history), state=self.state(), done=self.done,
+        return dict(history=deepcopy(self.history), state=self.state(), done=self.done, success=self.success,
                     physics=self.env.get_sim_state().copy())
 
     def restore(self, snapshot):
@@ -100,7 +111,7 @@ class LIBEROReplay:
         for action in snapshot['history']:
             self.observation, _, _, _ = self.env.step(action.tolist())
         self.history = deepcopy(snapshot['history'])
-        self.done = snapshot['done']
+        self.done, self.success = snapshot['done'], snapshot['success']
         np.testing.assert_allclose(self.state(), snapshot['state'], atol=1e-8, rtol=0,
                                    err_msg='Candidate replay changed concept state')
         np.testing.assert_allclose(self.env.get_sim_state(), snapshot['physics'], atol=1e-8, rtol=0,
@@ -112,14 +123,40 @@ class LIBEROReplay:
         physical, _ = self.queries.query(self.observation, control, mode, full)
         self.observation, task_reward, done, _ = self.env.step(physical.tolist())
         self.history.append(physical.copy())
-        self.done = bool(done or self.env.check_success())
+        self.success = bool(self.env.check_success())
+        self.done = bool(done or self.success)
         height = float(self.state()[0])
         # New hybrid objective, explicitly different from the paper's linear
         # height reward: quadratic concept error + sparse task success.
         steering_reward = -(height-self.target)**2
-        reward = steering_reward + self.task_weight*float(self.done)
+        reward = steering_reward + self.task_weight*float(self.success)
         return self.state(), reward, self.done, dict(height=height,
-            task_reward=float(task_reward), success=self.done, steering_reward=steering_reward)
+            task_reward=float(task_reward), success=self.success, steering_reward=steering_reward)
+
+
+def probe_response(queries, probes, args, report):
+    """Keep exact fixed-forward profiling available alongside adaptive SVD."""
+    policy = joint_control.NormalizedFFNPolicy(queries)
+    report['pss_measurement'] = 'normalized decoded 7D actions, before environment gripper conversion'
+    if args.adaptive_probes:
+        sub = joint_control.adaptive_basis(
+            policy, probes, queries.description, rank=args.control_dim, seed=args.seed,
+            epsilons=[args.delta * m for m in (1, 2, 4)], report=report)
+        report['pss_probe_delta'] = report['probe_attempts'][-1]['epsilon']
+        # A truncated SVD does not supply the complete Gram matrix.
+        return sub.basis, dict(retained_singular_values=sub.singular_values)
+
+    def decode(ids, controls):
+        actions = [policy.action(probes[int(index)], queries.description, control.cpu().numpy())
+                   for index, control in zip(ids[:, 0].tolist(), controls)]
+        return torch.as_tensor(np.asarray(actions), dtype=torch.float64)
+
+    report.update(probe_difference='forward', pss_probe_delta=args.delta)
+    gram, eigenvalues, eigenbasis = estimate_basis(decode,
+        torch.arange(len(probes))[:, None], torch.zeros(len(probes), policy.activation_dim, dtype=torch.float64),
+        delta=args.delta, batch_size=1)
+    report.update(pss_eigenvalues=eigenvalues.tolist(), requested_rank=args.control_dim)
+    return eigenbasis[:, :args.control_dim].numpy(), dict(gram=gram.numpy(), eigenvalues=eigenvalues.numpy())
 
 
 def run(args):
@@ -136,19 +173,25 @@ def run(args):
         reward='negative squared height error + task_weight * task success',
         settings={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         source_sha256={Path(path).name: hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            for path in (__file__, steering_adapter.__file__, control_core.__file__, pss_core.__file__)})
+            for path in (__file__, steering_adapter.__file__, control_core.__file__,
+                         pss_core.__file__, joint_control.__file__)})
     save_json(output/'summary.json', report)
     env, model, queries = None, None, None
     try:
-        import imageio.v2 as imageio
+        if args.adaptive_probes:
+            from steering import audit
+            report['source_sha256']['steering/audit.py'] = hashlib.sha256(
+                Path(audit.__file__).read_bytes()).hexdigest()
+        if not args.probe_only:
+            import imageio.v2 as imageio
+        if not torch.cuda.is_available():
+            raise RuntimeError('This bounded 7B pilot requires a GPU')
         import tensorflow as tf
         tf.config.set_visible_devices([], 'GPU')
         from libero.libero import benchmark
         from experiments.robot.openvla_utils import get_vla, get_processor
         from experiments.robot.libero.libero_utils import get_libero_env
         from experiments.robot.robot_utils import set_seed_everywhere
-        if not torch.cuda.is_available():
-            raise RuntimeError('This bounded 7B pilot requires a GPU')
         torch.set_num_threads(4)
         set_seed_everywhere(args.seed)
         manifest = json.loads((args.work/'results/checkpoints.json').read_text())[args.suite]
@@ -173,7 +216,7 @@ def run(args):
         suite = benchmark.get_benchmark_dict()[args.suite]()
         task = suite.get_task(args.task_id)
         initial_states = suite.get_task_init_states(args.task_id)
-        if len(initial_states) < 6:
+        if len(initial_states) < (2 if args.probe_only else 6):
             raise ValueError('Need disjoint probe, calibration and evaluation initial states')
         env, description = get_libero_env(task, 'openvla', resolution=256)
         # Replaying full physical prefixes restores controller history. Soft
@@ -185,34 +228,35 @@ def run(args):
         for _ in range(args.probe_states):
             probes.append(deepcopy(probe_env.observation))
             probe_env.step(None)
-        physical_base, _ = queries.query(probes[0])
-        physical_zero, _ = queries.query(probes[0], np.zeros(len(UP_CLUSTER)), full=True)
+            if probe_env.done:
+                break
+        physical_base, normalized_base = queries.query(probes[0])
+        physical_zero, normalized_zero = queries.query(probes[0], np.zeros(len(UP_CLUSTER)), full=True)
         np.testing.assert_array_equal(physical_base, physical_zero,
                                       err_msg='Zero delta must reproduce unsteered OpenVLA')
-        report.update(prompt=description, zero_delta_matches_baseline=True, status='estimating_pss')
+        np.testing.assert_array_equal(normalized_base, normalized_zero,
+                                      err_msg='Zero delta changed the normalized probe action')
+        report.update(prompt=description, zero_delta_matches_baseline=True, status='estimating_pss',
+                      probe_states_used=len(probes))
         save_json(output/'summary.json', report)
 
-        def decode(ids, controls):
-            actions = [queries.query(probes[int(index)], control.cpu().numpy(), full=True)[1]
-                       for index, control in zip(ids[:, 0].cpu().tolist(), controls)]
-            return torch.as_tensor(np.asarray(actions), dtype=torch.float64)
-
-        gram, eigenvalues, eigenbasis = estimate_basis(decode,
-            torch.arange(len(probes))[:, None], torch.zeros(len(probes), len(UP_CLUSTER), dtype=torch.float64),
-            delta=args.delta, batch_size=1)
-        basis = eigenbasis[:, :args.control_dim]
+        basis, spectrum = probe_response(queries, probes, args, report)
+        control_dim = basis.shape[1]
+        np.savez(output/'response.npz', basis=basis, **spectrum)
+        report.update(queries_through_pss=queries.count, control_dim_used=control_dim)
+        if args.probe_only:
+            verify_frozen(model, versions, report)
+            report['status'] = 'probe_only_completed'
+            return report
         queries.pss_hook = FFNCoefficientIntervention(model, UP_CLUSTER, basis)
-        report.update(pss_eigenvalues=eigenvalues.tolist(), pss_probe_delta=args.delta,
-            pss_measurement='normalized decoded 7D actions, before environment gripper conversion',
-            queries_through_pss=queries.count,
-            status='identifying_dynamics')
+        report['status'] = 'identifying_dynamics'
         save_json(output/'summary.json', report)
         xs, us, ys, groups = [], [], [], []
         rng = np.random.default_rng(args.seed)
         for episode in range(4):
             simulator = LIBEROReplay(env, queries, initial_states[episode+2], args.seed+200+episode)
             for _ in range(args.identification_steps):
-                control = rng.uniform(-args.bound, args.bound, args.control_dim)
+                control = rng.uniform(-args.bound, args.bound, control_dim)
                 state = simulator.state()
                 nxt, _, done, _ = simulator.step(control)
                 xs.append(state)
@@ -229,8 +273,7 @@ def run(args):
                            identity_rmse_m=float(np.sqrt(np.mean((x[~train]-y[~train])**2))))
         report['identification'] = diagnostics
         np.savez(output/'model_and_probes.npz', A=linear.A, B=linear.B, c=linear.c,
-                 states=x, controls=u, next_states=y, train_mask=train, basis=basis.numpy(),
-                 gram=gram.numpy(), eigenvalues=eigenvalues.numpy())
+                 states=x, controls=u, next_states=y, train_mask=train, basis=basis, **spectrum)
         save_json(output/'summary.json', report)
         if heldout_rmse > args.max_model_rmse:
             raise ValueError('Height model failed the held-out prediction threshold')
@@ -238,9 +281,6 @@ def run(args):
             raise ValueError('Height model is worse than the no-motion predictor on held-out states')
         if np.linalg.norm(linear.B) < 1e-9:
             raise ValueError('No measurable FFN-control-to-height response')
-        gain, lqr_diagnostics = dare_gain(linear, Q=np.array([[args.height_cost]]),
-                                         R=np.eye(args.control_dim))
-        report['lqr'] = lqr_diagnostics
         report['queries_through_identification'] = queries.count
         report['status'] = 'evaluating'
         methods = {}
@@ -248,12 +288,11 @@ def run(args):
             simulator = LIBEROReplay(env, queries, initial_states[0], args.seed+1000,
                                      task_weight=args.task_weight)
             target = np.array([simulator.target])
-            equilibrium = np.linalg.lstsq(linear.B, target-linear.A @ target-linear.c, rcond=None)[0]
-            eq_error = float(np.linalg.norm(linear.predict(target, equilibrium)-target))
-            # Saturation is explicit, and the stability diagnostic above applies
-            # only to the unconstrained fitted model, not to nonlinear VLA motion.
-            lqr = Candidate('lqr', lambda t, state: equilibrium-gain @ (state-target), args.bound)
-            candidates = candidate_set(linear, lqr, args.horizon, count=2, scale=args.option_scale)
+            candidates, diagnostics = joint_control.tracking_candidates(
+                linear, target, np.array([[args.height_cost]]), np.eye(control_dim),
+                args.bound, args.horizon, count=2, scale=args.option_scale)
+            report['lqr'] = diagnostics
+            lqr = next(c for c in candidates if c.name == 'lqr')
             pid = HeightPID(simulator.target)
             trace, frames, total = [], [], 0.
             initial_queries = queries.count
@@ -288,29 +327,27 @@ def run(args):
                 raise RuntimeError('Video did not decode to the expected number of frames')
             methods[method] = dict(seed=simulator.seed, initial_state_index=0,
                 initial_height=simulator.initial_height, target_height=simulator.target,
-                executed_steps=len(trace), task_success=simulator.done, return_value=total,
+                executed_steps=len(trace), task_success=simulator.success, return_value=total,
                 mean_height=float(np.mean([row['height'] for row in trace])),
                 height_p95_m=float(np.percentile([row['height'] for row in trace], 95)),
                 aat_above_initial_m_s=float(sum(max(row['height']-simulator.initial_height, 0.) for row in trace)/20),
                 aat_threshold_m=simulator.initial_height, timestep_seconds=.05,
                 final_target_error=abs(float(simulator.state()[0])-simulator.target),
-                queries=queries.count-initial_queries, equilibrium=equilibrium.tolist(),
-                equilibrium_residual=eq_error, equilibrium_exceeds_bound=bool(np.any(np.abs(equilibrium)>args.bound)),
+                queries=queries.count-initial_queries, equilibrium=diagnostics['equilibrium'],
+                equilibrium_residual=diagnostics['equilibrium_residual'],
+                equilibrium_exceeds_bound=diagnostics['equilibrium_exceeds_bound'],
                 video=str(video), decoded_video_frames=decoded_frames, trace=trace)
             report['methods'] = methods
             save_json(output/'summary.json', report)
-        unchanged = versions == [parameter._version for parameter in model.parameters()]
-        frozen = all(not parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
-        report.update(parameter_versions_unchanged=unchanged, parameters_frozen_without_gradients=frozen)
-        if not unchanged or not frozen:
-            raise RuntimeError('Frozen VLA parameter checks failed')
+        verify_frozen(model, versions, report)
         report['status'] = 'execution_check_completed'
     except Exception as error:
         report.update(status='failed', error=f'{type(error).__name__}: {error}')
         raise
     finally:
         if queries is not None:
-            report.update(total_vla_queries=queries.count, vla_query_seconds=queries.seconds)
+            report.update(total_vla_queries=queries.count, vla_query_seconds=queries.seconds,
+                          full_ffn_hook_calls=queries.full_hook.hook_calls)
         save_json(output/'summary.json', report)
         if env is not None:
             env.close()
@@ -327,6 +364,10 @@ def main():
     parser.add_argument('--control-dim', type=int, default=2)
     parser.add_argument('--probe-states', type=int, default=4)
     parser.add_argument('--delta', type=float, default=1.)
+    parser.add_argument('--adaptive-probes', action='store_true',
+                        help='Use paired +/- probes at delta, 2x and 4x until a response is found')
+    parser.add_argument('--probe-only', action='store_true',
+                        help='Save the response basis and exit before identification or evaluation')
     parser.add_argument('--bound', type=float, default=5.)
     parser.add_argument('--ridge', type=float, default=1e-6)
     parser.add_argument('--identification-steps', type=int, default=8)
